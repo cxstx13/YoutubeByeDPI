@@ -1,0 +1,5 @@
+work/
+*.mpp
+.gradle/
+build/
+tools/
