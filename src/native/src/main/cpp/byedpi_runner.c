@@ -80,6 +80,13 @@ static void run_profile(int argc,char **argv) {
     optreset=1;
 #endif
     int ok=parse_args(argc,argv)==0;
+    // Stop waiting for an unanswered ClientHello. Disable the timer
+    // after the first response so buffering never kills an active stream.
+    if (ok && !params.tls_timeout) {
+        params.tls_timeout = 6500;
+        params.tls_to_count_lim = 1;
+        params.tls_to_bytes_lim = 1;
+    }
     if(ok && !params.def_ttl) params.def_ttl=get_default_ttl();
     if(ok && params.def_ttl>0 && !params.daemonize && !params.pid_file &&
         params.laddr.sa.sa_family==AF_INET && ntohs(params.laddr.in.sin_port)==18080 &&

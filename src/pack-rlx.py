@@ -23,7 +23,7 @@ def configure(data):
 
 sha=lambda b:hashlib.sha256(b).hexdigest()
 base=Path(os.environ['TOOLS'])/'rlx.jar'
-p=Path('work'); dst=Path('YouTubeByeDPI-1.0.0.mpp')
+p=Path('work'); dst=Path('YoutubeByeDPI.mpp')
 assert len(list((p/'combo').glob('*.dex')))==1
 with zipfile.ZipFile(base) as orig,zipfile.ZipFile(p/'patch.jar') as kotlin,zipfile.ZipFile(dst,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as out:
  for n in orig.namelist():
@@ -35,11 +35,11 @@ with zipfile.ZipFile(base) as orig,zipfile.ZipFile(p/'patch.jar') as kotlin,zipf
   if n==defaults_path: data=configure(data)
   if n=='META-INF/MANIFEST.MF':
    data=re.sub(br'(?m)^Description: .*?(?:\r\n [^\r\n]*)*\r\n',b'Description: YouTube with ByeDPI and preset preferences\r\n',data)
-   data=data.replace(b'Name: RLX Patches',b'Name: YouTubeByeDPI').replace(b'Version: 2.6.0\r',b'Version: 1.0.0\r').replace(b'Patcher-Version: 2.8.2',b'Patcher-Version: 2.9.0')
+   data=data.replace(b'Name: RLX Patches',b'Name: YoutubeByeDPI').replace(b'Version: 2.6.0\r',b'Version: 1.0.6\r').replace(b'Patcher-Version: 2.8.2',b'Patcher-Version: 2.9.0')
    data=re.sub(br'(?m)^(?:Contact|Source|Website): [^\r\n]+\r?\n',b'',data)
    data=data.replace(b'Author: Ramik4',b'Author: cxstx')
    data=re.sub(br'Timestamp: [0-9]+',b'Timestamp: 1797110400000',data)
-   assert b'Name: YouTubeByeDPI' in data and b'Version: 1.0.0' in data
+   assert b'Name: YoutubeByeDPI' in data and b'Version: 1.0.6' in data
   out.writestr(n,data)
  for n in kotlin.namelist():
   if n.endswith(('.class','.kotlin_module')):out.writestr(n,kotlin.read(n))

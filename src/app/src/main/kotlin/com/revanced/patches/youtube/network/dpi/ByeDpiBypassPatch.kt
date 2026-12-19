@@ -2,6 +2,7 @@
 package com.revanced.patches.youtube.network.dpi
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.patch.*
 import app.morphe.patches.shared.misc.settings.preference.NonInteractivePreference
 import app.morphe.patches.youtube.misc.settings.PreferenceScreen
@@ -31,6 +32,14 @@ val byeDpiBypassPatch = patch(
     extendWith("extensions/cxstx-byedpi.mpe")
     execute {
         registerPreference()
+        // The local SOCKS transport handles TCP only.
+        val quic = mutableClassDefByOrNull("Lapp/morphe/extension/shared/patches/DisableQUICProtocolPatch;")
+            ?.methods?.singleOrNull { it.name == "disableQUICProtocol" && it.returnType == "Z" && it.parameterTypes.size == 1 }
+            ?: throw PatchException("ByeDPI: missing Cronet QUIC setting")
+        quic.addInstructions(0, """
+            invoke-static/range { p0 .. p0 }, $ENGINE->allowQuic(Z)Z
+            move-result p0
+        """.trimIndent())
         // Upstream releases cannot update this private build. Suppress the
         // startup dialog even if an older install saved the stable channel.
         mutableClassDefByOrNull("Lapp/rlx/extension/shared/RlxUpdateNotice;")

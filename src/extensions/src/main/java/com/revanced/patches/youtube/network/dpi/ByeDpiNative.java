@@ -3,7 +3,6 @@ package com.revanced.patches.youtube.network.dpi;
 import android.app.Activity;
 import android.app.Application;
 import android.content.Context;
-import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.text.InputType;
@@ -41,7 +40,11 @@ public class ByeDpiNative {
             "-s1+s -d1+s -r1+s -S -a1 -At,r,s -o1 -d2 -s3+s -r1+s -S -a1";
 
     private static final String KEY_VISIBLE = "visible_only";
-    private static boolean desired;
+    private static volatile boolean desired;
+
+    public static boolean allowQuic(boolean original) {
+        return original && !desired;
+    }
     private static volatile String loadedArgs = "";
     private static boolean registered, attempted, hooked, visibleOnly, active;
     private static String status = "Ожидание открытия YouTube";
@@ -51,9 +54,11 @@ public class ByeDpiNative {
         if (registered || app == null) return;
         if (android.os.Build.VERSION.SDK_INT >= 28 &&
                 !app.getPackageName().equals(Application.getProcessName())) return;
+        // Cronet can be configured before the first Activity is created.
+        desired = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, true);
         registerUiHook(app);
         registered = true;
-        Log.i(TAG, "UI callbacks registered; engine deferred");
+        ensureStarted(app);
     }
 
     public static synchronized void start() {
@@ -103,8 +108,35 @@ public class ByeDpiNative {
         }
     }
 
+    // Called on the main thread at startup or when enabling from the panel.
+    // Once loaded, reuse the JNI library even if hook installation failed.
+    private static boolean libraryLoaded;
+    private static boolean installHooks(Context a) {
+        if (hooked) return true;
+        try {
+            if (!libraryLoaded) {
+                loadEngine(a);
+                libraryLoaded = true;
+            }
+            int result = initHooks();
+            if (result != 0) {
+                status = "Ошибка подключения: " + result;
+                Log.e(TAG, status);
+                return false;
+            }
+            hooked = true;
+            status = "Прокси ещё не готов или остановлен";
+            return true;
+        } catch (Exception | LinkageError t) {
+            status = "Ошибка запуска (" + processAbi() + ", Android " +
+                    android.os.Build.VERSION.RELEASE + ")\n" + t;
+            Log.e(TAG, status, t);
+            return false;
+        }
+    }
+
     // Activity callbacks run on the main thread. Never initialize from a background job.
-    private static void ensureStarted(Activity a) {
+    private static void ensureStarted(Context a) {
         if (attempted) return;
         attempted = true;
         try {
@@ -115,15 +147,10 @@ public class ByeDpiNative {
                 status = "Выключено";
                 return;
             }
-            loadEngine(a);
-            int res = initHooks();
-            if (res != 0) {
-                status = "Ошибка подключения: " + res;
-                Log.e(TAG, status);
-                return;
-            }
-            hooked = true;
-            loadedArgs = prefs.getString(KEY_ARGS, PRESET_AUTO_CASCADE);
+            if (!installHooks(a)) return;
+            setCloudflare(prefs.getBoolean("cloudflare", true));
+            setIpv4Only(prefs.getBoolean("ipv4_only", true));
+            loadedArgs = prefs.getString(KEY_ARGS, PROFILES[1]);
             initByeDPIWithArgs(loadedArgs);
             activate(true);
             status = "Прокси ещё не готов или остановлен";
@@ -136,6 +163,11 @@ public class ByeDpiNative {
     }
 
     private static native boolean proxyReady();
+    private static native void setIpv4Only(boolean enabled);
+    private static native int tunnelCount();
+    private static native void setCloudflare(boolean enabled);
+    private static native String stats();
+    private static native byte[] resolveProbe(String host);
 
     private static void registerUiHook(Application app) {
         app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
@@ -169,7 +201,7 @@ public class ByeDpiNative {
         "-d1 -s1+s -s3+s -s6+s -s9+s -s12+s -s15+s -s20+s -s30+s -a1",
         PRESET_AUTO_CASCADE, PRESET_MOBILE_4G, PRESET_AGGRESSIVE_SNI
     };
-    private static final String[] TITLES = {"Профиль 11", "Профиль 12", "Профиль 14", "Авто-каскад", "4G+ · профиль 02", "SNI + OOB", "Своя стратегия"};
+    private static final String[] TITLES = {"Чередование", "Смешанное разделение", "Простое разделение", "Автоматическая", "Мобильная сеть", "Внеполосные данные", "Своя стратегия"};
     private static final int CUSTOM_ID = PROFILES.length;
     private static int index(String value) {
         for (int i=0; i<PROFILES.length; ++i) if (PROFILES[i].equals(value)) return i;
@@ -207,13 +239,42 @@ public class ByeDpiNative {
     private static native boolean stopEngine();
     private static final java.util.concurrent.atomic.AtomicBoolean busy = new java.util.concurrent.atomic.AtomicBoolean();
     private static volatile int screens;
+    // romanvht/ByeDPIAndroid v.1.8.2, proxytest_googlevideo.sites + proxytest_youtube.sites
     private static final String[] HOSTS={
-        "rr1---sn-4axm-n8vs.googlevideo.com", "rr4---sn-jvhnu5g-c35d.googlevideo.com",
-        "rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com", "rr1---sn-xguxaxjvh-gufl.googlevideo.com",
-        "rr1---sn-8ph2xajvh-5xge.googlevideo.com", "rr1---sn-gvnuxaxjvh-o8ge.googlevideo.com",
-        "youtubei.googleapis.com", "i.ytimg.com"
+        "rr1---sn-4axm-n8vs.googlevideo.com",
+        "rr1---sn-gvnuxaxjvh-o8ge.googlevideo.com",
+        "rr1---sn-ug5onuxaxjvh-p3ul.googlevideo.com",
+        "rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com",
+        "rr4---sn-q4flrnsl.googlevideo.com",
+        "rr10---sn-gvnuxaxjvh-304z.googlevideo.com",
+        "rr14---sn-n8v7kn7r.googlevideo.com",
+        "rr16---sn-axq7sn76.googlevideo.com",
+        "rr1---sn-8ph2xajvh-5xge.googlevideo.com",
+        "rr1---sn-gvnuxaxjvh-5gie.googlevideo.com",
+        "rr12---sn-gvnuxaxjvh-bvwz.googlevideo.com",
+        "rr5---sn-n8v7knez.googlevideo.com",
+        "rr1---sn-u5uuxaxjvhg0-ocje.googlevideo.com",
+        "rr2---sn-q4fl6ndl.googlevideo.com",
+        "rr5---sn-gvnuxaxjvh-n8vk.googlevideo.com",
+        "rr4---sn-jvhnu5g-c35d.googlevideo.com",
+        "rr1---sn-q4fl6n6y.googlevideo.com",
+        "rr2---sn-hgn7ynek.googlevideo.com",
+        "rr1---sn-xguxaxjvh-gufl.googlevideo.com",
+        "youtu.be",
+        "youtube.com",
+        "i.ytimg.com",
+        "i9.ytimg.com",
+        "yt3.ggpht.com",
+        "yt4.ggpht.com",
+        "googleapis.com",
+        "jnn-pa.googleapis.com",
+        "googleusercontent.com",
+        "signaler-pa.youtube.com",
+        "youtubei.googleapis.com",
+        "manifest.googlevideo.com",
+        "yt3.googleusercontent.com",
     };
-    private static final int VIDEO=6;
+    private static final int VIDEO=19;
     private static boolean switchTo(String args){
         if(!stopEngine())return false;
         initByeDPIWithArgs(args);
@@ -223,33 +284,60 @@ public class ByeDpiNative {
     }
     // Fixed destinations only. Probe the HTTP response over verified TLS; no redirects, cookies or account data.
     private static final class Sample {
-        int id,video,other;
-        long millis;
+        int id,video,other,resolvedVideo,resolvedOther;
+        long videoMillis, worst;
         Sample(int profile){id=profile;}
-        int count(){return video+other;}
-        long mean(){return count()==0?Long.MAX_VALUE:millis/count();}
-        boolean better(Sample s){
-            if(video==0)return false;
-            if(s==null || video!=s.video)return s==null || video>s.video;
-            if(other!=s.other)return other>s.other;
-            return mean()<s.mean();
+        void record(int k,long ms){
+            if(ms<0)return;
+            if(k>=VIDEO){other++;return;}
+            video++;
+            videoMillis+=ms;
+            worst=Math.max(worst,ms);
         }
-        String label(){return TITLES[id]+"  ·  видео "+video+"/"+VIDEO+"  ·  API/превью "+other+"/2"+(count()>0?"  ·  "+mean()+" мс":"");}
+        long mean(){return video==0?0:videoMillis/video;}
+        // Penalize lost video requests and long tails. UI success breaks close ties.
+        long score(){return (resolvedVideo-video)*2400L + mean() + worst/2 + (resolvedOther-other)*150L;}
+        boolean better(Sample s){
+            return video>0 && (s==null || score()<s.score());
+        }
+        String label(){return TITLES[id]+"  ·  видео "+video+"/"+resolvedVideo+"  ·  API/превью "+other+"/"+resolvedOther+
+                (video>0?"  ·  среднее "+mean()+" мс, макс. "+worst+" мс":"");}
+    }
+    // Resolve once outside the single-threaded local proxy. Each strategy
+    // is tested against the same addresses, with the original TLS host.
+    private static byte[][] resolveHosts(java.util.concurrent.ExecutorService pool)
+            throws InterruptedException {
+        byte[][] addresses=new byte[HOSTS.length][];
+        java.util.List<java.util.concurrent.Callable<byte[]>> jobs=new java.util.ArrayList<>();
+        for(String host:HOSTS) jobs.add(()->resolveProbe(host));
+        java.util.List<java.util.concurrent.Future<byte[]>> results=
+                pool.invokeAll(jobs,10000,java.util.concurrent.TimeUnit.MILLISECONDS);
+        for(int i=0;i<results.size();i++){
+            try{addresses[i]=results.get(i).get();}
+            catch(java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException ignored){}
+        }
+        return addresses;
     }
     private static class Probe implements java.util.concurrent.Callable<Long> {
         final String host; final java.net.Socket plain=new java.net.Socket(java.net.Proxy.NO_PROXY);
-        Probe(String h){host=h;}
+        final byte[] ip;
+        Probe(String h,byte[] address){host=h;ip=address;}
         void close(){try{plain.close();}catch(Exception ignored){}}
+        java.util.concurrent.ScheduledExecutorService deadlines;
         public Long call(){
+            java.util.concurrent.ScheduledFuture<?> timeout =
+                    deadlines.schedule(this::close, 5, java.util.concurrent.TimeUnit.SECONDS);
             long begin=android.os.SystemClock.elapsedRealtime();
             try {
+                if(ip==null)return -1L;
                 plain.connect(new java.net.InetSocketAddress("127.0.0.1",18080),400);
-                plain.setSoTimeout(1800);
+                plain.setSoTimeout(5000);
                 java.io.OutputStream out=plain.getOutputStream();java.io.DataInputStream in=new java.io.DataInputStream(plain.getInputStream());
                 out.write(new byte[]{5,1,0});out.flush();if(in.readUnsignedShort()!=1280)return -1L;
-                byte[] name=host.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-                byte[] req=new byte[name.length+7]; req[0]=5;req[1]=1;req[3]=3;req[4]=(byte)name.length;
-                System.arraycopy(name,0,req,5,name.length);req[req.length-2]=1;req[req.length-1]=(byte)187;out.write(req);out.flush();
+                byte[] req=new byte[ip.length+6];
+                req[0]=5;req[1]=1;req[3]=(byte)(ip.length==4?1:4);
+                System.arraycopy(ip,0,req,4,ip.length);
+                req[req.length-2]=1;req[req.length-1]=(byte)187;out.write(req);out.flush();
                 if(in.readUnsignedShort()!=1280 || in.read()!=0)return -1L;
                 int type=in.read();int n=type==1?4:type==4?16:type==3?in.read():-1;if(n<1)return -1L;
                 in.readFully(new byte[n+2]);
@@ -257,7 +345,7 @@ public class ByeDpiNative {
                 try(javax.net.ssl.SSLSocket tls=(javax.net.ssl.SSLSocket)f.createSocket(plain,host,443,true)) {
                     javax.net.ssl.SSLParameters params=tls.getSSLParameters();
                     params.setEndpointIdentificationAlgorithm("HTTPS");tls.setSSLParameters(params);
-                    tls.setSoTimeout(1800);tls.startHandshake();
+                    tls.setSoTimeout(5000);tls.startHandshake();
                     if(!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host,tls.getSession()))return -1L;
                     String head="HEAD / HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n";
                     tls.getOutputStream().write(head.getBytes(java.nio.charset.StandardCharsets.US_ASCII));tls.getOutputStream().flush();
@@ -266,7 +354,7 @@ public class ByeDpiNative {
                     if(!http.matches("HTTP/1\\.[01] [234][0-9][0-9]"))return -1L;
                     return android.os.SystemClock.elapsedRealtime()-begin;
                 }
-            }catch(Exception ignored){return -1L;}finally{close();}
+            }catch(Exception ignored){return -1L;}finally{timeout.cancel(false);close();}
         }
     }
 
@@ -281,10 +369,16 @@ public class ByeDpiNative {
         final LinearLayout root, body, options;
         final ScrollView scroll;
         final TextView selected, statusTitle, statusInfo, notice, save;
-        final android.widget.Switch enable, foreground;
+        final android.widget.Switch enable, foreground, ipv4, dnsSwitch;
         final EditText custom;
         final android.widget.RadioGroup list;
-        int choice;
+        int choice, savedChoice;
+        String savedTitle() {
+            int match = index(saved);
+            if (savedChoice == CUSTOM_ID && match != CUSTOM_ID)
+                return "Своя стратегия (" + TITLES[match] + ")";
+            return TITLES[savedChoice];
+        }
         String saved;
         LinearLayout column(int bg,int px,int py) {
             LinearLayout v=new LinearLayout(c); v.setOrientation(LinearLayout.VERTICAL);
@@ -304,11 +398,11 @@ public class ByeDpiNative {
         Panel(Activity act) {
             a=act;dlg=new android.app.Dialog(a,android.R.style.Theme_Material_Dialog_NoActionBar);
             c=dlg.getContext();prefs=a.getSharedPreferences(PREFS_NAME,Context.MODE_PRIVATE);
-            saved=prefs.getString(KEY_ARGS,PRESET_AUTO_CASCADE);choice=index(saved);
+            saved=prefs.getString(KEY_ARGS,PROFILES[1]);savedChoice = prefs.getBoolean("custom_selected", false) ? CUSTOM_ID : index(saved);
+            choice = savedChoice;
             root=column(BG,16,12);root.setBackground(shape(c,BG,26));
             LinearLayout header=new LinearLayout(c);header.setGravity(Gravity.CENTER_VERTICAL);pad(header,4,4);
             header.addView(text(c,"ByeDPI",25,WHITE,true),new LinearLayout.LayoutParams(0,-2,1));
-            TextView badge=text(c,"1.0.0",11,BLUE,true);badge.setBackground(shape(c,0xff24364f,14));pad(badge,11,5);header.addView(badge);
             add(root,header,0);
             scroll=new ScrollView(c);scroll.setVerticalScrollBarEnabled(false);
             body=column(BG,0,0);body.setFocusableInTouchMode(true);scroll.addView(body,new ScrollView.LayoutParams(-1,-2));
@@ -321,6 +415,12 @@ public class ByeDpiNative {
             enable=toggle("Включить ByeDPI",prefs.getBoolean(KEY_ENABLED,true));
             foreground=toggle("Только на экране",prefs.getBoolean(KEY_VISIBLE,false));
             add(settings,enable,0);View line=new View(c);line.setBackgroundColor(0xff373940);settings.addView(line,new LinearLayout.LayoutParams(-1,dp(c,1)));
+            dnsSwitch=toggle("DNS Cloudflare · 1.1.1.1",prefs.getBoolean("cloudflare", true));
+            add(settings,dnsSwitch,0);
+            add(settings,text(c,"Для доменов YouTube и Google. При сбое используется системный DNS. После смены перезапусти YouTube.",13,SUB,false),0);
+            ipv4=toggle("Только IPv4",prefs.getBoolean("ipv4_only", true));
+            add(settings,ipv4,0);
+            add(settings,text(c,"Если видео долго открывается, попробуй IPv4. Требуется поддержка IPv4 в сети.",13,SUB,false),0);
             add(settings,foreground,0);
             TextView hint=text(c,"В фоне новые соединения пойдут напрямую. Музыка может прерваться.",13,SUB,false);
             hint.setPadding(0,0,0,dp(c,6));add(settings,hint,0);add(body,settings,12);
@@ -360,6 +460,9 @@ public class ByeDpiNative {
             save=action(c,"Применить",BLUE,INK);footer.addView(save,new LinearLayout.LayoutParams(0,-2,1.35f));add(root,footer,8);
             save.setOnClickListener(v->persist());
             enable.setOnCheckedChangeListener((b,on)->render());
+            dnsSwitch.setOnCheckedChangeListener((b,on)->render());
+            ipv4.setOnCheckedChangeListener((b,on)->render());
+            foreground.setOnCheckedChangeListener((b,on)->render());
             custom.addTextChangedListener(this);
             render(); refresh();
         }
@@ -368,13 +471,15 @@ public class ByeDpiNative {
         void refresh(){
             if(scanning)return;
             boolean ready=hooked && proxyReady();
-            statusTitle.setText(!desired?"Выключено":!hooked && status.equals("Выключено")?"Ожидает перезапуска":ready && active?"●  Локальный прокси готов":status);
-            statusInfo.setText((ready && active?"Сейчас: "+TITLES[index(loadedArgs)]+"  ·  ":"")+"Нажми, чтобы обновить статус");
+            statusTitle.setText(!desired?"Выключено":ready && active?"●  Локальный прокси готов":status);
+            statusInfo.setText((ready && active?"Сейчас: "+savedTitle()+"\nTCP через прокси за запуск: "+tunnelCount()+"\n"+stats()+"\n":"")+"Нажми, чтобы обновить статус");
         }
-        boolean pending(){return enable.isChecked() && (!hooked || !value().equals(loadedArgs));}
+        boolean pending(){return enable.isChecked() != desired || choice != savedChoice || !value().equals(saved)
+                    || dnsSwitch.isChecked()!=prefs.getBoolean("cloudflare", true)
+                    || ipv4.isChecked()!=prefs.getBoolean("ipv4_only", true) || foreground.isChecked() != visibleOnly;}
         void render(){
-            boolean on=enable.isChecked();foreground.setEnabled(on);foreground.setAlpha(on?1f:.5f);
-            selected.setText((value().equals(saved)?"Сохранено: ":"Выбор: ")+TITLES[choice]+(options.getVisibility()==View.VISIBLE?"   ▴":"   ▾"));
+            boolean on=enable.isChecked();dnsSwitch.setEnabled(on);ipv4.setEnabled(on);foreground.setEnabled(on);foreground.setAlpha(on?1f:.5f);
+            selected.setText((choice == savedChoice && value().equals(saved)?"Сохранено: ":"Выбор: ")+TITLES[choice]+(options.getVisibility()==View.VISIBLE?"   ▴":"   ▾"));
             custom.setVisibility(choice==CUSTOM_ID?View.VISIBLE:View.GONE);
             notice.setText(pending()?"Нажми «Применить», затем открой ролик заново.":"Настройки применяются к новым соединениям.");
             notice.setTextColor(pending()?WARN:SUB);
@@ -385,67 +490,88 @@ public class ByeDpiNative {
         volatile boolean cancelScan,scanning,closed;
         void post(Runnable r){main.post(()->{if(!closed && dlg.isShowing()) r.run();});}
         void lock(boolean lock){
-            enable.setEnabled(!lock);foreground.setEnabled(!lock&&enable.isChecked());selected.setEnabled(!lock);
+            dnsSwitch.setEnabled(!lock&&enable.isChecked());ipv4.setEnabled(!lock&&enable.isChecked());enable.setEnabled(!lock);foreground.setEnabled(!lock&&enable.isChecked());selected.setEnabled(!lock);
             custom.setEnabled(!lock);save.setEnabled(!lock);save.setAlpha(lock?.4f:1f);
             options.setVisibility(View.GONE);results.setEnabled(!lock);
             for(int i=0;i<results.getChildCount();i++)results.getChildAt(i).setEnabled(!lock);
         }
         boolean cancelled(){return cancelScan || closed || screens==0;}
-        Sample measure(int id,java.util.concurrent.ExecutorService workers){
+        Sample measure(int id,byte[][] addresses,java.util.concurrent.ExecutorService workers){
             Sample s=new Sample(id);
+            for(int i=0;i<addresses.length;i++) if(addresses[i]!=null){
+                if(i<VIDEO)s.resolvedVideo++;else s.resolvedOther++;
+            }
             java.util.ArrayList<Probe> tasks=new java.util.ArrayList<>();
-            for(String h:HOSTS)tasks.add(new Probe(h));
+            java.util.concurrent.ScheduledExecutorService deadlines =
+                    java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+            for(int i=0;i<HOSTS.length;i++){
+                Probe probe = new Probe(HOSTS[i],addresses[i]);
+                probe.deadlines = deadlines;
+                tasks.add(probe);
+            }
             try {
-                java.util.List<java.util.concurrent.Future<Long>> fs=workers.invokeAll(tasks,2600,java.util.concurrent.TimeUnit.MILLISECONDS);
+                java.util.List<java.util.concurrent.Future<Long>> fs=workers.invokeAll(tasks,10500,java.util.concurrent.TimeUnit.MILLISECONDS);
                 for(int k=0;k<fs.size();k++)try{
                     long ms=fs.get(k).get(); if(ms<0)continue;
-                    if(k<VIDEO)s.video++;else s.other++;s.millis+=ms;
+                    s.record(k,ms);
                 }catch(Exception ignored){}
             }catch(InterruptedException ex){cancelScan=true;}
-            finally{for(Probe p:tasks)p.close();}
+            finally{for(Probe p:tasks)p.close(); deadlines.shutdownNow();}
             return s;
         }
         void setupPicker(){
             find=action(c,"Подобрать стратегию",BLUE,INK);add(body,find,12);
-            progress=text(c,"4 профиля  ·  6 видеосерверов + 2 адреса интерфейса. Проверка прервёт текущие соединения. Видео не скачивается.",13,SUB,false);
+            progress=text(c,"6 стратегий  ·  19 видеосерверов + 13 адресов YouTube. Проверка прервёт текущие соединения. Видео не скачивается.",13,SUB,false);
             add(body,progress,8);results=column(BG,0,0);add(body,results,0);
             dlg.setOnDismissListener(d->{closed=true;cancelScan=true;});
             find.setOnClickListener(v->{
                 if(scanning){cancelScan=true;find.setText("Останавливаю…");return;}
-                if(!hooked||!desired||!enable.isChecked()){progress.setText("Сначала включи ByeDPI и примени настройку. Если движок ещё не запускался, открой приложение заново после остановки.");return;}
+                if(pending()){progress.setText("Сначала примени выбранные настройки.");return;}
+                if(!hooked||!desired||!enable.isChecked()){progress.setText("Сначала включи ByeDPI и примени настройку.");return;}
                 if(!busy.compareAndSet(false,true)){progress.setText("Предыдущая операция ещё завершается.");return;}
                 results.removeAllViews();lock(true);cancelScan=false;scanning=true;find.setText("Остановить подбор");
-                statusTitle.setText("Идёт проверка");statusInfo.setText("Прежний профиль вернётся после замера");
+                statusTitle.setText("Идёт проверка");statusInfo.setText("Прежняя стратегия вернётся после замера");
                 scroll.post(()->scroll.smoothScrollTo(0,find.getTop()));
                 new Thread(this::scan,"ProfileCheck").start();
             });
         }
         void scan(){
             String previous=loadedArgs;
-            java.util.concurrent.ExecutorService pool=java.util.concurrent.Executors.newFixedThreadPool(HOSTS.length);
+            java.util.concurrent.ExecutorService pool=java.util.concurrent.Executors.newFixedThreadPool(20);
             java.util.ArrayList<Sample> rows=new java.util.ArrayList<>();Sample best=null;
+            boolean switched=false;
+            int resolved=0;
             try{
-                int[] ids={0,1,2,4};
+                post(()->progress.setText("Проверяю адреса серверов…"));
+                byte[][] addresses=resolveHosts(pool);
+                for(int i=0;i<VIDEO;i++) if(addresses[i]!=null) resolved++;
+                if(resolved==0)return;
+                int[] ids={2,0,1,4,3,5};
                 for(int j=0;j<ids.length && !cancelled();j++){
+                    if(j>0) Thread.sleep(1000);
+                    if(cancelled()) break;
                     final int id=ids[j],step=j+1;
-                    post(()->progress.setText(step+" из 4   ·   "+TITLES[id]));
+                    post(()->progress.setText(step+" из "+ids.length+"   ·   "+TITLES[id]));
+                    switched=true;
                     boolean ok=switchTo(PROFILES[id]);if(cancelled())break;
                     if(!ok){post(()->add(results,text(c,TITLES[id]+" · не запустился",13,WARN,false),6));continue;}
-                    Sample row=measure(id,pool);if(cancelled())break;
+                    Sample row=measure(id,addresses,pool);if(cancelled())break;
                     rows.add(row);if(row.better(best))best=row;
                     post(()->add(results,text(c,row.label(),13,WHITE,false),8));
                 }
-            }catch(RuntimeException e){cancelScan=true;Log.w(TAG,"Profile check stopped",e);}
+            }catch(InterruptedException e){cancelScan=true;}
+            catch(RuntimeException e){cancelScan=true;Log.w(TAG,"Profile check stopped",e);}
             finally{
-                pool.shutdownNow();boolean restored=switchTo(previous);
+                pool.shutdownNow();boolean restored=!switched || switchTo(previous);
+                String dns="DNS видео: "+resolved+"/"+VIDEO+". ";
                 busy.set(false);Sample winner=best;
                 post(()->{
                     scanning=false;lock(false);refresh();render();find.setText("Повторить подбор");
                     if(cancelScan||rows.isEmpty()||winner==null){
-                        progress.setText(!restored?"Не удалось восстановить движок. Останови YouTube и открой снова.":cancelScan?"Подбор отменён. Возвращён прежний профиль.":"Видеоузлы не ответили. Стратегия не изменена.");return;
+                        progress.setText(dns+(!restored?"Не удалось восстановить движок. Останови YouTube и открой снова.":cancelScan?"Подбор отменён. Возвращена прежняя стратегия.":"Видеоузлы не ответили. Стратегия не изменена."));return;
                     }
                     results.removeAllViews();
-                    progress.setText((restored?"":"Не удалось вернуть старый профиль. ")+"Лучший в замере: "+TITLES[winner.id]+". Нажми на строку для выбора, затем «Применить». Ответ сервера не гарантирует воспроизведение.");
+                    progress.setText(dns+(restored?"":"Не удалось вернуть прежнюю стратегию. ")+"Лучший в замере: "+TITLES[winner.id]+". Нажми на строку для выбора, затем «Применить». Ответ сервера не гарантирует воспроизведение.");
                     for(Sample x:rows){TextView item=action(c,x.label(),x==winner?0xff24364f:CARD,x==winner?BLUE:WHITE);
                         item.setTextSize(13);item.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);add(results,item,6);
                         item.setOnClickListener(v->{list.check(list.getChildAt(x.id).getId());render();});}
@@ -460,31 +586,58 @@ public class ByeDpiNative {
             }
             if(!busy.compareAndSet(false,true)){notice.setText("Подожди завершения операции");return;}
             boolean on=enable.isChecked(),only=foreground.isChecked();
-            SharedPreferences.Editor e=prefs.edit().putBoolean(KEY_ENABLED,on).putBoolean(KEY_VISIBLE,only).putString(KEY_ARGS,args);
+            if (on && !installHooks(a)) {
+                busy.set(false);
+                progress.setText(status);
+                scroll.smoothScrollTo(0,find.getTop());
+                return;
+            }
+            boolean useDns = dnsSwitch.isChecked();
+            boolean useIpv4 = ipv4.isChecked();
+            SharedPreferences.Editor e=prefs.edit().putBoolean("cloudflare",useDns).putBoolean("ipv4_only",useIpv4).putBoolean(KEY_ENABLED,on).putBoolean(KEY_VISIBLE,only).putString(KEY_ARGS,args);
+            int selectedChoice = choice;
+            e.putBoolean("custom_selected", selectedChoice == CUSTOM_ID);
             if(choice==CUSTOM_ID)e.putString(CUSTOM,args);else if(index(saved)==CUSTOM_ID)e.putString(CUSTOM,saved);
             lock(true);find.setEnabled(false);dlg.setCancelable(false);save.setText("Применяю…");
             String previous=loadedArgs;
+            boolean stopping = !on && hooked;
+            boolean wasEnabled = desired;
+            if (stopping) {
+                desired = false;
+                activate(false);
+            }
             new Thread(()->{
-                boolean change=on&&hooked&&(!args.equals(previous)||!proxyReady());
-                boolean success=!change || switchTo(args);
+                boolean change = on && (!args.equals(previous) || !proxyReady());
+                boolean success = stopping ? stopEngine() : !change || switchTo(args);
                 if(success)success=e.commit();
-                boolean recovered=success||!change||switchTo(previous);
+                boolean recovered = success || (!change && !stopping);
+                if (!recovered) {
+                    if (previous.isEmpty()) stopEngine();
+                    else recovered=switchTo(previous);
+                }
+                final boolean restored=recovered;
                 final boolean ok=success;
                 main.post(()->{
                     if(ok){
-                        saved=args;visibleOnly=only;desired=on;
-                        if(change) loadedArgs=args;
+                        if (on) { setCloudflare(useDns); setIpv4Only(useIpv4); }
+                        savedChoice=selectedChoice;saved=args;visibleOnly=only;desired=on;
+                        loadedArgs = on ? args : "";
                         activate(on&&(!only||screens>0));
+                    } else if (stopping) {
+                        desired = wasEnabled;
+                        activate(restored && (!visibleOnly || screens > 0));
                     }
                     busy.set(false);
                     if(closed||!dlg.isShowing())return;
                     dlg.setCancelable(true);lock(false);find.setEnabled(true);save.setText("Применить");render();refresh();
-                    if(!ok){progress.setText(recovered?"Не применилось. Возвращена прежняя стратегия.":"Ошибка запуска. Останови приложение и открой заново.");scroll.smoothScrollTo(0,find.getTop());return;}
-                    if(on&&!hooked){
-                        new android.app.AlertDialog.Builder(c).setTitle("Настройки сохранены").setMessage("При старте ByeDPI был выключен или не загрузился. Останови YouTube Morphe через Android и открой снова.").setNegativeButton("Позже",null).setPositiveButton("О приложении",(d,i)->{
-                            try{a.startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+a.getPackageName())));}catch(RuntimeException ignored){}
-                        }).show();
-                    }else{progress.setText(on?"Применено: "+TITLES[index(args)]+". Открой ролик заново.":"ByeDPI выключен для новых соединений."); scroll.smoothScrollTo(0,0);}
+                    if(!ok){
+                        progress.setText(restored ? "Не удалось сохранить. Прежние настройки сохранены." :
+                                "Прокси не запустился. Выбери другую стратегию и нажми «Применить».");
+                        scroll.smoothScrollTo(0,find.getTop());
+                        return;
+                    }
+                    progress.setText(on?"Применено: "+savedTitle()+". Открой ролик заново.":"Встроенный ByeDPI выключен. Для сброса сетевых настроек перезапусти YouTube.");
+                    scroll.smoothScrollTo(0,0);
                 });
             },"ProfileApply").start();
         }

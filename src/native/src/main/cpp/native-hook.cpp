@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <stdio.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -130,6 +131,54 @@ static bool is_loopback_addr(const struct sockaddr *a) {
     return false;
 }
 
+static std::atomic<bool> ipv4_only{false};
+static std::atomic<int> tunnels{0};
+#include <initializer_list>
+#include "youtube_dns.h"
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_revanced_patches_youtube_network_dpi_ByeDpiNative_setCloudflare(JNIEnv *, jclass, jboolean value) {
+    cloudflare.store(value == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_revanced_patches_youtube_network_dpi_ByeDpiNative_stats(JNIEnv *env, jclass) {
+    char text[256];
+    snprintf(text,sizeof(text),"DNS 1.1.1.1: %d · резерв: %d\nUDP 443 отклонено: %d · TCP напрямую (IPv6): %d",
+        dns_hits.load(),dns_fallback.load(),udp_rejected.load(),direct_tcp.load());
+    return env->NewStringUTF(text);
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_revanced_patches_youtube_network_dpi_ByeDpiNative_resolveProbe(JNIEnv *env,jclass,jstring host) {
+    const char *name=env->GetStringUTFChars(host,nullptr);
+    if (!name) return nullptr;
+    addrinfo hints{}, *list=nullptr;
+    hints.ai_socktype=SOCK_STREAM;
+    hints.ai_family=ipv4_only ? AF_INET : AF_UNSPEC;
+    int rc=getaddrinfo(name,nullptr,&hints,&list);
+    env->ReleaseStringUTFChars(host,name);
+    if (rc || !list) return nullptr;
+    bool v4=list->ai_family==AF_INET;
+    const void *addr=v4 ? (void*)&((sockaddr_in*)list->ai_addr)->sin_addr :
+                          (void*)&((sockaddr_in6*)list->ai_addr)->sin6_addr;
+    int size=v4 ? 4 : 16;
+    jbyteArray bytes=env->NewByteArray(size);
+    if (bytes) env->SetByteArrayRegion(bytes,0,size,(const jbyte*)addr);
+    freeaddrinfo(list);
+    return bytes;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_revanced_patches_youtube_network_dpi_ByeDpiNative_setIpv4Only(JNIEnv *, jclass, jboolean value) {
+    ipv4_only.store(value == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_revanced_patches_youtube_network_dpi_ByeDpiNative_tunnelCount(JNIEnv *, jclass) {
+    return tunnels.load();
+}
+
 static int my_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
     if (!g_bypass_enabled.load() || !byedpi_ready() || is_byedpi_thread() || !addr ||
             addrlen < sizeof(sa_family_t) ||
@@ -140,7 +189,15 @@ static int my_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
     }
     int type = 0;
     socklen_t len = sizeof(type);
-    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_STREAM)
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len))
+        return orig_connect(fd, addr, addrlen);
+    // Let clients retry HTTPS over TCP instead of waiting for QUIC to time out.
+    if (type == SOCK_DGRAM && port_of(addr) == 443) {
+        ++udp_rejected;
+        errno = ENETUNREACH;
+        return -1;
+    }
+    if (type != SOCK_STREAM)
         return orig_connect(fd, addr, addrlen);
 
     sockaddr_in local{};
@@ -151,10 +208,17 @@ static int my_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
     const sockaddr *proxy = reinterpret_cast<const sockaddr *>(&local);
     socklen_t size = sizeof(local);
     if (addr->sa_family == AF_INET6) {
+        const auto *v6 = reinterpret_cast<const sockaddr_in6 *>(addr);
+        if (ipv4_only.load() && !IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+            errno = ENETUNREACH;
+            return -1;
+        }
         int v6only = 0;
         len = sizeof(v6only);
-        if (getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &len) || v6only)
+        if (getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &len) || v6only) {
+            ++direct_tcp;
             return orig_connect(fd, addr, addrlen);
+        }
         mapped.sin6_family = AF_INET6;
         mapped.sin6_port = local.sin_port;
         mapped.sin6_addr.s6_addr[10] = mapped.sin6_addr.s6_addr[11] = 0xff;
@@ -175,6 +239,7 @@ static int my_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
         errno = ECONNABORTED;
         return -1;
     }
+    ++tunnels;
     return 0;
 }
 
@@ -199,6 +264,9 @@ Java_com_revanced_patches_youtube_network_dpi_ByeDpiNative_initHooks(JNIEnv *, j
         return -2;
     }
 
+    shadowhook_hook_sym_name("libc.so","getaddrinfo",(void*)local_lookup,(void**)&system_lookup);
+    shadowhook_hook_sym_name("libandroid.so","android_getaddrinfofornetwork",
+                             (void*)local_network_lookup,(void**)&network_lookup);
     LOGI("connect hook installed successfully (universal mode, port 18080)");
     return 0;
 }

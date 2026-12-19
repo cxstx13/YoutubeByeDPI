@@ -71,6 +71,7 @@ target_include_directories(byedpi_lib PUBLIC "${byedpi_SOURCE_DIR}")
 add_library(${CMAKE_PROJECT_NAME} SHARED
     native-hook.cpp
     byedpi_runner.c
+    local_connect.c
 )
 
 target_link_libraries(${CMAKE_PROJECT_NAME}
@@ -81,5 +82,5 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
     byedpi_lib
 )
 
-target_link_options(${CMAKE_PROJECT_NAME} PRIVATE -Wl,--wrap=exit -Wl,--wrap=loop_event -Wl,-z,max-page-size=16384)
+target_link_options(${CMAKE_PROJECT_NAME} PRIVATE -Wl,--wrap=connect_hook -Wl,--wrap=exit -Wl,--wrap=loop_event -Wl,-z,max-page-size=16384)
 

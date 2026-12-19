@@ -125,7 +125,7 @@
   "shorts_quality_default_mobile": 1080,
   "shorts_quality_default_wifi": 1080,
   "splash_screen_style": "fps_60_black_and_white",
-  "spoof_video_streams_client_type": "android_vr_sabr",
+  "spoof_video_streams": false,
   "swipe_brightness_value": 0.12,
   "swipe_left_zone": "brightness",
   "swipe_right_zone": "volume",
